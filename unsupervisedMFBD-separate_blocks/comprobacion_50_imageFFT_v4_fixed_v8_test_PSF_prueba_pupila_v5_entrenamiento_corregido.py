@@ -189,7 +189,6 @@ class Network(nn.Module):
             raise Exception(f"The pixel size is not small enough to model a telescope with D={self.telescope_diameter} cm")
             
         pupil = util.aperture(npix=self.npix_image, cent_obs = self.central_obscuration / self.telescope_diameter / self.overfill, spider=0, overfill=self.overfill)
-        print(f"Pupil shape: {pupil.shape}")
         pupil = torch.tensor(pupil.astype('float32'))
             
         # Leave buffer initialization deferred to update_telescope_basis()
@@ -384,7 +383,6 @@ class DynamicStackDataset(Dataset):
             if not tel_dir.is_dir():
                 continue
                 
-            #config_path = tel_dir / "config.json"
             config_path = tel_dir / "config.json"
             if not config_path.exists():
                 print(f"Warning: Skipping {tel_dir.name} because config.json was not found.")
@@ -527,7 +525,7 @@ class DynamicStackDataset(Dataset):
 
         return {
             "images": input_2ch,             # [N_frames, 2, H, W]
-            "images_ft": fft_complex,        # [N_frames, H, W] (complejo)
+            "images_ft": fft_complex,       # [N_frames, H, W] (complejo)
             "config": active_config,
             "filename": sample_info["filename"],
             "tel_dir_name": sample_info.get("tel_dir_name", ""),
@@ -609,19 +607,11 @@ def evaluate_reconstruction_and_modes(model_path, data_path, orig_data_path, sav
     save_dir.mkdir(parents=True, exist_ok=True)
     orig_data_path = Path(orig_data_path)
     
-    # 1. Cargar Dataset de Validación
-    print("[INFO] Cargando dataset de validación...")
+    # 1. Cargar Dataset (Test en este caso)
+    print("[INFO] Cargando dataset...")
     dataset = DynamicStackDataset(root_dir=data_path, orig_data_path=orig_data_path, seed=42)
-    test_sample_info = dataset.test_samples[0]
-    print(f"[INFO] Stack seleccionado: {test_sample_info['module_path'].name}")
     
-    test_sample = dataset.sample_slice(test_sample_info, n_frames=50, start_idx=0)
-    images_2ch = test_sample["images"].unsqueeze(0).to(device)     # [1, 50, 2, H, W]
-    images_ft = test_sample["images_ft"].unsqueeze(0).to(device)   # [1, 50, H, W]
-    cfg = test_sample["config"]
-    H, W = images_2ch.shape[-2], images_2ch.shape[-1]
-
-    # 2. Inicializar y Cargar Modelo Entrenado
+    # 2. Inicializar y Cargar Modelo Entrenado (Una única vez)
     print("[INFO] Cargando modelo y pesos...")
     model = Network(device=device, n_modes=119, n_frames=50, basis_for_wavefront='kl').to(device)
     checkpoint = torch.load(model_path, map_location=device)
@@ -632,190 +622,148 @@ def evaluate_reconstruction_and_modes(model_path, data_path, orig_data_path, sav
         model.load_state_dict(checkpoint)
     model.eval()
 
-    print("[INFO] Actualizando bases del telescopio...")
-    model.update_telescope_basis(
-        pixel_size=cfg["pixel_size"],
-        telescope_diameter=cfg["telescope_diameter"],
-        central_obscuration=cfg.get("central_obscuration", 0.0),
-        wavelength=cfg["wavelength"],
-        npix_image=H
-    )
-
-    # 3. Preprocesamiento e Inferencia
-    print("[INFO] Ejecutando inferencia...")
-    variance = torch.tensor([1e-3], dtype=torch.float32, device=device)
-    lengths = torch.tensor([50], dtype=torch.int64, device=device)
-
-    with torch.no_grad():
-        coeff, num, den, psf, psf_ft, loss = model(images_2ch, images_ft, variance, lengths=lengths)
-
-    # =========================================================================
-    # DIAGNÓSTICO EXHAUSTIVO DE FASE Y MODOS
-    # =========================================================================
-    pupil_bool = (model.pupil > 0.5)
-    wf_f0 = torch.einsum('ij,jkl->ikl', coeff[0:1], model.basis).squeeze(0)
-    fase_pupila = wf_f0[pupil_bool]
-
-    print("\n" + "="*50)
-    print("DIAGNÓSTICO FÍSICO DE LA FASE:")
-    print(f"Modo KL 1 (amplitud): {coeff[0, 0].item():.5f} rad")
-    print(f"Modo KL 2 (amplitud): {coeff[0, 1].item():.5f} rad")
-    print(f"Modo KL 3 (amplitud): {coeff[0, 2].item():.5f} rad")
-    print(f"Rango de fase en la pupila: [{fase_pupila.min().item():.3f}, {fase_pupila.max().item():.3f}] rad")
-    print(f"RMS del frente de onda dentro de la pupila: {fase_pupila.std().item():.4f} rad")
-    print(f"Strehl aproximado (exp(-RMS^2)): {np.exp(-fase_pupila.std().item()**2):.4f}")
-    print("="*50 + "\n")
-
-    # Guardar mapa 2D del frente de onda en la pupila para ver su forma geométrica
-    wf_masked = (wf_f0 * model.pupil).cpu().numpy()
-    plt.imsave(save_dir / "wavefront_pupil_frame0.png", wf_masked, cmap='coolwarm')
-    print(f"--> Mapa de frente de onda guardado en: {save_dir / 'wavefront_pupil_frame0.png'}")
-
-    # =========================================================================
-    # DIAGNÓSTICO Y EXTRACCIÓN DE PSFs
-    # =========================================================================
-    # psf shape: [B * Nf, H, W] -> [50, H, W]
-    print("[INFO] Procesando y guardando PSFs...")
-    
-    # Recentrar la componente DC desde (0, 0) al centro geométrico (H//2, W//2)
-    psfs_centered = torch.fft.fftshift(psf, dim=(-2, -1)).cpu().numpy()
-    
-    # PSF instantánea (frame 0) y PSF promediada (long-exposure del burst)
-    psf_f0 = psfs_centered[0]
-    psf_mean = psfs_centered.mean(axis=0)
-
-    # Coordenadas para recorte central (128x128) para inspección sin dispersión de ceros
-    cy, cx = H // 2, W // 2
-    box = min(64, H // 2)
-    psf_f0_crop = psf_f0[cy - box : cy + box, cx - box : cx + box]
-    psf_mean_crop = psf_mean[cy - box : cy + box, cx - box : cx + box]
-
-    # Diagnóstico del RMS del frente de onda (frame 0)
-    wavefront_f0 = torch.einsum('ij,jkl->ikl', coeff[0:1], model.basis).squeeze(0)
-    pupil_mask = (model.pupil > 0.5)
-    rms_rad = torch.std(wavefront_f0[pupil_mask]).item()
-    print(f"--> [DIAGNÓSTICO] RMS del frente de onda (frame 0): {rms_rad:.4f} rad")
-
-    # 1. Guardar TIFFs float32
-    tiff.imwrite(save_dir / "psf_frame_0.tiff", psf_f0.astype(np.float32))
-    tiff.imwrite(save_dir / "psf_frame_0_crop128.tiff", psf_f0_crop.astype(np.float32))
-    tiff.imwrite(save_dir / "psf_burst_mean.tiff", psf_mean.astype(np.float32))
-    tiff.imwrite(save_dir / "psf_burst_mean_crop128.tiff", psf_mean_crop.astype(np.float32))
-
-    # 2. Guardar PNGs (Lineal y Logarítmico del ROI recortado)
-    plt.imsave(save_dir / "psf_frame_0_crop_linear.png", psf_f0_crop, cmap='viridis')
-    plt.imsave(save_dir / "psf_frame_0_crop_log.png", np.log10(psf_f0_crop + 1e-6), cmap='inferno')
-    plt.imsave(save_dir / "psf_burst_mean_crop_log.png", np.log10(psf_mean_crop + 1e-6), cmap='inferno')
-    print(f"--> PSFs guardadas exitosamente en {save_dir}")
-
-    # --- TAREA 1: Reconstrucción del Objeto (Filtro de Wiener) y Búsqueda de Imagen Original ---
-    print("[INFO] Generando gráfica y archivos del objeto reconstruido...")
-    eps = 1e-6
-    object_ft = num / (den.real + variance[:, None, None] + eps)
-    
-    # Inversa de Fourier directa
-    object_spatial_complex = torch.fft.ifft2(object_ft, norm="ortho")
-    object_reconstructed_raw = object_spatial_complex.real.squeeze().cpu().numpy()
-
-    # Aplicar restricción física de no-negatividad (positividad)
-    object_reconstructed = np.clip(object_reconstructed_raw, a_min=0, a_max=None)
-    
-    # Guardar objeto reconstruido en TIFF (32-bit float) y PNG
-    obj_tiff_path = save_dir / "reconstructed_object.tiff"
-    tiff.imwrite(obj_tiff_path, object_reconstructed.astype(np.float32))
-    obj_single_png_path = save_dir / "reconstructed_object.png"
-    plt.imsave(obj_single_png_path, object_reconstructed, cmap='gray')
-
-    # Búsqueda del stack de imágenes originales correspondiente
-    tel_name = test_sample_info["tel_dir_name"]
-    mod_filename = test_sample_info["module_path"].name
-    base_stem = mod_filename.split('_cropped')[0]
-    
-    orig_tel_dir = orig_data_path / tel_name
-    matched_orig_path = None
-    
-    if orig_tel_dir.exists():
-        for orig_file in sorted(orig_tel_dir.glob("*.tif*")):
-            if base_stem in orig_file.name:
-                matched_orig_path = orig_file
-                break
-                
-    if matched_orig_path and matched_orig_path.exists():
-        print(f"[INFO] Imagen original equivalente encontrada en: {matched_orig_path}")
-        raw_orig_stack = tiff.imread(matched_orig_path)[:50].astype("float32")
+    # Procesar TODAS las imágenes de test
+    for test_idx, test_sample_info in enumerate(dataset.test_samples):
+        print(f"\n[INFO] Procesando stack de test {test_idx + 1}/{len(dataset.test_samples)}: {test_sample_info['module_path'].name}")
         
-        orig_H, orig_W = raw_orig_stack.shape[-2], raw_orig_stack.shape[-1]
-        if orig_H > H or orig_W > W:
-            start_h = (orig_H - H) // 2
-            start_w = (orig_W - W) // 2
-            raw_orig_stack = raw_orig_stack[:, start_h:start_h + H, start_w:start_w + W]
+        test_sample = dataset.sample_slice(test_sample_info, n_frames=50, start_idx=0)
+        images_2ch = test_sample["images"].unsqueeze(0).to(device)     # [1, 50, 2, H, W]
+        images_ft = test_sample["images_ft"].unsqueeze(0).to(device)   # [1, 50, H, W]
+        cfg = test_sample["config"]
+        H, W = images_2ch.shape[-2], images_2ch.shape[-1]
+
+        print("[INFO] Actualizando bases del telescopio...")
+        model.update_telescope_basis(
+            pixel_size=cfg["pixel_size"],
+            telescope_diameter=cfg["telescope_diameter"],
+            central_obscuration=cfg.get("central_obscuration", 0.0),
+            wavelength=cfg["wavelength"],
+            npix_image=H
+        )
+
+        # 3. Preprocesamiento e Inferencia
+        print("[INFO] Ejecutando inferencia...")
+        variance = torch.tensor([1e-3], dtype=torch.float32, device=device)
+        lengths = torch.tensor([50], dtype=torch.int64, device=device)
+
+        with torch.no_grad():
+            coeff, num, den, psf, psf_ft, loss = model(images_2ch, images_ft, variance, lengths=lengths)
+
+        base_name = Path(test_sample_info['module_path']).stem
+
+        # --- TAREA 1: Reconstrucción del Objeto (Filtro de Wiener) y Búsqueda de Imagen Original ---
+        print(f"[INFO] Generando gráfica y archivos del objeto reconstruido para {base_name}...")
+        eps = 1e-6
+        object_ft = num / (den.real + variance[:, None, None] + eps)
+        
+        # Inversa de Fourier directa sin fftshift erróneo
+        object_spatial_complex = torch.fft.ifft2(object_ft, norm="ortho")
+        object_reconstructed_raw = object_spatial_complex.real.squeeze().cpu().numpy()
+
+        # Aplicar restricción física de no-negatividad (positividad)
+        object_reconstructed = np.clip(object_reconstructed_raw, a_min=0, a_max=None)
+        
+        # Guardar objeto reconstruido por separado en TIFF (32-bit float)
+        obj_tiff_path = save_dir / f"reconstructed_object_{base_name}.tiff"
+        tiff.imwrite(obj_tiff_path, object_reconstructed.astype(np.float32))
+        print(f"--> Objeto reconstruido aislado guardado en TIFF exitosamente en: {obj_tiff_path}")
+
+        # Guardar objeto reconstruido por separado en PNG
+        obj_single_png_path = save_dir / f"reconstructed_object_{base_name}.png"
+        plt.imsave(obj_single_png_path, object_reconstructed, cmap='gray')
+        print(f"--> Objeto reconstruido aislado guardado en PNG exitosamente en: {obj_single_png_path}")
+
+        # Búsqueda del stack de imágenes originales correspondiente
+        tel_name = test_sample_info["tel_dir_name"]
+        mod_filename = test_sample_info["module_path"].name
+        
+        # Extraer identificador base del nombre (e.g. "CHR181", "wds15245", etc.)
+        base_stem = mod_filename.split('_cropped')[0]
+        
+        orig_tel_dir = orig_data_path / tel_name
+        matched_orig_path = None
+        
+        if orig_tel_dir.exists():
+            for orig_file in sorted(orig_tel_dir.glob("*.tif*")):
+                if base_stem in orig_file.name:
+                    matched_orig_path = orig_file
+                    break
+                
+        if matched_orig_path and matched_orig_path.exists():
+            print(f"[INFO] Imagen original equivalente encontrada en: {matched_orig_path}")
+            raw_orig_stack = tiff.imread(matched_orig_path)[:50].astype("float32")
             
-        degraded_mean = raw_orig_stack.mean(axis=0)
-    else:
-        print(f"[WARNING] No se encontró coincidencia directa para '{base_stem}' en {orig_tel_dir}. Usando media de canal de módulo.")
-        degraded_mean = images_2ch[0, :, 0, :, :].mean(dim=0).cpu().numpy()
+            # Aplicar el mismo recorte central si la imagen original es más grande
+            orig_H, orig_W = raw_orig_stack.shape[-2], raw_orig_stack.shape[-1]
+            if orig_H > H or orig_W > W:
+                start_h = (orig_H - H) // 2
+                start_w = (orig_W - W) // 2
+                raw_orig_stack = raw_orig_stack[:, start_h:start_h + H, start_w:start_w + W]
+                
+            degraded_mean = raw_orig_stack.mean(axis=0)
+        else:
+            print(f"[WARNING] No se encontró coincidencia directa para '{base_stem}' en {orig_tel_dir}. Usando media de canal de módulo.")
+            degraded_mean = images_2ch[0, :, 0, :, :].mean(dim=0).cpu().numpy()
 
-    # Guardar imagen media degradada
-    mean_tiff_path = save_dir / "degraded_mean_input.tiff"
-    tiff.imwrite(mean_tiff_path, degraded_mean.astype(np.float32))
-    mean_png_path = save_dir / "degraded_mean_input.png"
-    plt.imsave(mean_png_path, degraded_mean, cmap='gray')
+        # Guardar la imagen media de la entrada degradada por separado en TIFF (32-bit float)
+        mean_tiff_path = save_dir / f"degraded_mean_input_{base_name}.tiff"
+        tiff.imwrite(mean_tiff_path, degraded_mean.astype(np.float32))
+        print(f"--> Media de entrada degradada guardada en TIFF exitosamente en: {mean_tiff_path}")
 
-    # Gráfica combinada de 3 paneles: Entrada Degradada, Objeto Reconstruido y PSF Instantánea
-    fig, axes = plt.subplots(1, 3, figsize=(18, 6))
-    axes[0].imshow(degraded_mean, cmap='gray')
-    axes[0].set_title("Media Simple (Entrada Degradada)")
-    axes[0].axis('off')
+        # Guardar la imagen media de la entrada degradada por separado en PNG
+        mean_png_path = save_dir / f"degraded_mean_input_{base_name}.png"
+        plt.imsave(mean_png_path, degraded_mean, cmap='gray')
+        print(f"--> Media de entrada degradada guardada en PNG exitosamente en: {mean_png_path}")
 
-    axes[1].imshow(object_reconstructed, cmap='gray')
-    axes[1].set_title("Objeto Reconstruido (Wiener)")
-    axes[1].axis('off')
+        fig, axes = plt.subplots(1, 2, figsize=(12, 6))
+        axes[0].imshow(degraded_mean, cmap='gray')
+        axes[0].set_title("Media Simple (Entrada Original)")
+        axes[0].axis('off')
 
-    im_psf = axes[2].imshow(np.log10(psf_f0_crop + 1e-6), cmap='inferno')
-    axes[2].set_title(r"PSF Frame 0 ($\log_{10}$, ROI 128x128)")
-    axes[2].axis('off')
-    fig.colorbar(im_psf, ax=axes[2], fraction=0.046, pad=0.04)
+        axes[1].imshow(object_reconstructed, cmap='gray')
+        axes[1].set_title("Objeto Reconstruido (Wiener)")
+        axes[1].axis('off')
 
-    plt.suptitle(f"Reconstrucción y PSF - Stack: {test_sample_info['module_path'].name}", fontsize=14)
-    plt.tight_layout()
-    
-    obj_plot_path = save_dir / "inspection_reconstructed_and_psf.png"
-    plt.savefig(obj_plot_path, dpi=300)
-    plt.close()
-    print(f"--> Gráfica comparativa guardada exitosamente en: {obj_plot_path}")
+        plt.suptitle(f"Reconstrucción - Stack: {test_sample_info['module_path'].name}", fontsize=14)
+        plt.tight_layout()
+        
+        obj_plot_path = save_dir / f"inspection_reconstructed_object_{base_name}.png"
+        plt.savefig(obj_plot_path, dpi=300)
+        plt.close()
+        print(f"--> Gráfica comparativa guardada exitosamente en: {obj_plot_path}")
 
-    # --- TAREA 2: Espectro de los Modos KL ---
-    print("[INFO] Generando gráfica de decaimiento KL...")
-    coeff_np = coeff.squeeze().cpu().numpy()
-    mean_abs_coeff = np.mean(np.abs(coeff_np), axis=0)
-    std_coeff = np.std(coeff_np, axis=0)
+        # --- TAREA 2: Espectro de los Modos KL ---
+        print("[INFO] Generando gráfica de decaimiento KL...")
+        coeff_np = coeff.squeeze().cpu().numpy()
+        mean_abs_coeff = np.mean(np.abs(coeff_np), axis=0)
+        std_coeff = np.std(coeff_np, axis=0)
 
-    mode_indices = np.arange(1, 120)
+        mode_indices = np.arange(1, 120)
 
-    plt.figure(figsize=(10, 5))
-    plt.plot(mode_indices, mean_abs_coeff, marker='o', markersize=3, color='crimson', label=r'Amplitud Media $|\alpha_k|$')
-    plt.fill_between(mode_indices, mean_abs_coeff - std_coeff, mean_abs_coeff + std_coeff, color='crimson', alpha=0.2, label=r'Desviación ($\sigma$)')
-    
-    plt.yscale('log')
-    plt.xlabel("Índice del Modo KL")
-    plt.ylabel("Amplitud del Coeficiente (rad)")
-    plt.title("Espectro de Amplitud de los Modos KL")
-    plt.grid(True, which="both", linestyle="--", alpha=0.6)
-    plt.legend()
-    plt.tight_layout()
-    
-    kl_plot_path = save_dir / "inspection_kl_modes_decay.png"
-    plt.savefig(kl_plot_path, dpi=300)
-    plt.close()
-    print(f"--> Gráfica de modos KL guardada exitosamente en: {kl_plot_path}")
+        plt.figure(figsize=(10, 5))
+        plt.plot(mode_indices, mean_abs_coeff, marker='o', markersize=3, color='crimson', label=r'Amplitud Media $|\alpha_k|$')
+        plt.fill_between(mode_indices, mean_abs_coeff - std_coeff, mean_abs_coeff + std_coeff, color='crimson', alpha=0.2, label=r'Desviación ($\sigma$)')
+        
+        plt.yscale('log')
+        plt.xlabel("Índice del Modo KL")
+        plt.ylabel("Amplitud del Coeficiente (rad)")
+        plt.title("Espectro de Amplitud de los Modos KL")
+        plt.grid(True, which="both", linestyle="--", alpha=0.6)
+        plt.legend()
+        plt.tight_layout()
+        
+        kl_plot_path = save_dir / f"inspection_kl_modes_decay_{base_name}.png"
+        plt.savefig(kl_plot_path, dpi=300)
+        plt.close()
+        print(f"--> Gráfica de modos KL guardada exitosamente en: {kl_plot_path}")
 
 if __name__ == "__main__":
     import traceback
     try:
-        model_ckpt = "/scratch/paulabp/TFM/run_outputs_v6_50_acc_sched_instance_norm_2channels_imagesFFT_fixed_v8_prueba_pupila/best_model.pt"
+        model_ckpt = "/scratch/paulabp/TFM/run_outputs_v6_50_acc_sched_instance_norm_2channels_imagesFFT_fixed_v8_prueba_pupila_entrenamiento_corregido/best_model.pt"
         data_dir = "/scratch/paulabp/TFM/images/images_for_network/FFT/originals/FFTs"
         orig_data_dir = "/scratch/paulabp/TFM/images/images_for_network/originals_cropped"
-        output_dir = "/scratch/paulabp/TFM/run_outputs_v6_50_acc_sched_instance_norm_2channels_imagesFFT_fixed_v8_test_prueba_pupila_entrenamiento_corregido/run_outputs_comprobacion_50/plots"
+        output_dir = "/scratch/paulabp/TFM/run_outputs_v6_50_acc_sched_instance_norm_2channels_imagesFFT_fixed_v8_test_PSF_prueba_pupila_v5_entrenamiento_corregido/run_outputs_comprobacion_50/plots"
         
         evaluate_reconstruction_and_modes(model_ckpt, data_dir, orig_data_dir, save_dir=output_dir)
     except Exception as e:
